@@ -20,6 +20,8 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
+-dontobfuscate
+
 -keep class org.mozilla.javascript.** { *; }
 -keep class com.pg_axis.ytcnv.settings.SettingsSave { *; }
 -keep class com.pg_axis.ytcnv.settings.SettingsSave$** { *; }

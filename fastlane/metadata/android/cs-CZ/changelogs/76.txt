@@ -1,0 +1,6 @@
+Opravy chyb:
+- Odstranění obfuskace způsobená R8
+
+Co je nového:
+- Přepracována obrazovka fronty stahování
+- Přidána podpora pozastavování stahování

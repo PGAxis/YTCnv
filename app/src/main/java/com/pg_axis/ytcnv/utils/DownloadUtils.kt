@@ -3,9 +3,12 @@ package com.pg_axis.ytcnv.utils
 import android.util.Log
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -20,13 +23,31 @@ object DownloadUtils {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 20_000
 
+    // Each concurrent range has its own cursor. File length alone is unreliable
+    // because the output is preallocated before any bytes arrive.
+    class StreamCheckpoint {
+        private var source: String? = null
+        private var length = 0L
+        val written = LongArray(6)
+
+        fun prepare(url: String, total: Long, fileLength: Long) {
+            if (source != url || length != total || fileLength != total) {
+                written.fill(0)
+                source = url
+                length = total
+            }
+        }
+    }
+
     suspend fun downloadStream(
         url: String,
         outputPath: String,
+        checkpoint: StreamCheckpoint,
+        progressDispatcher: CoroutineDispatcher = Dispatchers.Main,
         onProgress: (Float) -> Unit,
         urlRefresher: (suspend () -> String)? = null
     ) = withContext(Dispatchers.IO) {
-        val chunkCount = 6
+        val chunkCount = checkpoint.written.size
         val maxRetries = 6
 
         fun fetchTotalBytes(streamUrl: String): Long {
@@ -44,6 +65,7 @@ object DownloadUtils {
         suspend fun downloadChunk(
             streamUrl: String,
             file: RandomAccessFile,
+            index: Int,
             start: Long,
             end: Long,
             downloaded: AtomicLong,
@@ -51,10 +73,11 @@ object DownloadUtils {
         ) {
             var retries = 0
             var currentUrl = streamUrl
-            var position = start
+            var position = start + checkpoint.written[index]
             var lastReportTime = 0L
 
-            while (true) {
+            while (position <= end) {
+                currentCoroutineContext().ensureActive()
                 var conn: HttpURLConnection? = null
                 try {
                     conn = URL(currentUrl).openConnection() as HttpURLConnection
@@ -68,25 +91,30 @@ object DownloadUtils {
                         Log.w("DL", "chunk $start-$end pos=$position -> HTTP $code $body")
                         throw IOException("HTTP $code")
                     }
+                    if (code != HttpURLConnection.HTTP_PARTIAL ||
+                        conn.getHeaderField("Content-Range")?.startsWith("bytes $position-") != true
+                    ) throw IOException("Server did not honor byte range")
                     val buffer = ByteArray(32768)
                     conn.inputStream.use { input ->
-                        var bytes = input.read(buffer)
-                        while (bytes >= 0) {
+                        while (position <= end) {
+                            currentCoroutineContext().ensureActive()
+                            val bytes = input.read(buffer, 0, minOf(buffer.size.toLong(), end - position + 1).toInt())
+                            if (bytes < 0) throw IOException("Incomplete range")
                             synchronized(file) {
                                 file.seek(position)
                                 file.write(buffer, 0, bytes)
                             }
+                            checkpoint.written[index] += bytes.toLong()
                             position += bytes
                             val total = downloaded.addAndGet(bytes.toLong())
 
                             val now = System.currentTimeMillis()
                             if (now - lastReportTime >= 100) {
                                 lastReportTime = now
-                                withContext(Dispatchers.Main) {
+                                withContext(progressDispatcher) {
                                     onProgress(total.toFloat() / totalBytes.toFloat())
                                 }
                             }
-                            bytes = input.read(buffer)
                         }
                     }
                     return
@@ -101,16 +129,21 @@ object DownloadUtils {
         }
 
         val totalBytes = fetchTotalBytes(url)
+        if (totalBytes <= 0) throw IOException("Unknown stream length")
         val chunkSize = totalBytes / chunkCount
-        val raf = RandomAccessFile(outputPath, "rw").also { it.setLength(totalBytes) }
-        val downloaded = AtomicLong(0)
-
-        raf.use { f ->
-            (0 until chunkCount).map { i ->
-                val start = i * chunkSize
-                val end = if (i == chunkCount - 1) totalBytes - 1 else start + chunkSize - 1
-                launch { downloadChunk(url, f, start, end, downloaded, totalBytes) }
-            }.joinAll()
+        RandomAccessFile(outputPath, "rw").use { file ->
+            checkpoint.prepare(url, totalBytes, file.length())
+            file.setLength(totalBytes)
+            val downloaded = AtomicLong(checkpoint.written.sum())
+            withContext(progressDispatcher) { onProgress(downloaded.get().toFloat() / totalBytes) }
+            coroutineScope {
+                repeat(chunkCount) { i ->
+                    val start = i * chunkSize
+                    val end = if (i == chunkCount - 1) totalBytes - 1 else start + chunkSize - 1
+                    launch { downloadChunk(url, file, i, start, end, downloaded, totalBytes) }
+                }
+            }
+            withContext(progressDispatcher) { onProgress(1f) }
         }
     }
 
@@ -128,7 +161,7 @@ object DownloadUtils {
             },
             null,
             { statistics ->
-                if (totalDurationSeconds > 0) {
+                if (cont.isActive && totalDurationSeconds > 0) {
                     val currentSeconds = statistics.time / 1000.0
                     val progress = (currentSeconds / totalDurationSeconds).toFloat().coerceIn(0f, 1f)
                     val now = System.currentTimeMillis()

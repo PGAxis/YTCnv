@@ -64,10 +64,19 @@ object FileSaver {
             ?: throw IllegalStateException("Could not access chosen folder")
         val newFile = pickedDir.createFile(mimeType, fileName)
             ?: throw IllegalStateException("Could not create file in chosen folder")
-        context.contentResolver.openOutputStream(newFile.uri)?.use { out ->
-            File(inputFilePath).inputStream().use { it.copyTo(out) }
+        return copyToNewFile(context, newFile.uri, inputFilePath)
+    }
+
+    private fun copyToNewFile(context: Context, uri: Uri, path: String): Uri {
+        try {
+            val output = context.contentResolver.openOutputStream(uri)
+                ?: throw java.io.IOException("Could not open output file")
+            output.use { out -> File(path).inputStream().use { it.copyTo(out) } }
+            return uri
+        } catch (e: Exception) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            throw e
         }
-        return newFile.uri
     }
 
     private fun saveToDownloads(context: Context, fileName: String, inputFilePath: String, mimeType: String): Uri {
@@ -79,10 +88,7 @@ object FileSaver {
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("Could not create MediaStore entry")
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                File(inputFilePath).inputStream().use { it.copyTo(out) }
-            }
-            return uri
+            return copyToNewFile(context, uri, inputFilePath)
         } else {
             val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val outFile = File(downloadsDir, fileName)

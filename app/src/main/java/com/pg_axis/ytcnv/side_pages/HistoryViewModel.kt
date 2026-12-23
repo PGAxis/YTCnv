@@ -13,9 +13,11 @@ class HistoryViewModel(application: Application): AndroidViewModel(application) 
     val queue: List<Video> get() = DownloadQueue.videoQueue
     val activeVideo: Video? get() = DownloadQueue.activeVideo
 
-    fun onMoveQueueItem(fromUid: Long, toUid: Long) = DownloadQueue.move(fromUid, toUid)
+    fun onMoveQueueItem(fromUid: Long, toUid: Long) = DownloadQueue.move(context, fromUid, toUid)
 
-    fun onRemoveQueueItem(video: Video) = DownloadQueue.remove(video)
+    fun togglePause(video: Video) = DownloadQueue.togglePause(context, video)
+
+    fun onRemoveQueueItem(video: Video) = DownloadQueue.remove(context, video)
 
     fun onRemove(urlOrId: String) {
         val updated = settings.downloadHistory.toMutableList()

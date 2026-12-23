@@ -1,5 +1,3 @@
-@file:kotlin.OptIn(ExperimentalMaterial3Api::class)
-
 package com.pg_axis.ytcnv.search_screens
 
 import android.annotation.SuppressLint
@@ -66,7 +64,7 @@ fun PreviewScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var skipIndicator by remember { mutableStateOf<Int?>(null) }
     var isSeeking by remember { mutableStateOf(false) }
-    var seekingProgress by remember { mutableFloatStateOf(0f) }
+    val seekState = rememberSliderState()
     // ----------------
 
     val exoPlayer = remember {
@@ -122,6 +120,9 @@ fun PreviewScreen(
         while (true) {
             currentPosition = exoPlayer.currentPosition
             duration = exoPlayer.duration.coerceAtLeast(0)
+            if (!isSeeking) {
+                seekState.value = if (duration > 0) currentPosition.toFloat() / duration else 0f
+            }
             isPlaying = exoPlayer.isPlaying
             delay(500.milliseconds)
         }
@@ -327,20 +328,17 @@ fun PreviewScreen(
                         .padding(horizontal = 12.dp)
                         .padding(bottom = 8.dp, top = 24.dp)
                 ) {
-                    val displayProgress = when {
-                        isSeeking -> seekingProgress
-                        duration > 0 -> currentPosition.toFloat() / duration.toFloat()
-                        else -> 0f
-                    }
                     Slider(
-                        value = displayProgress,
+                        state = seekState,
+                        enabled = duration > 0,
                         onValueChange = { v ->
                             isSeeking = true
-                            seekingProgress = v
+                            seekState.value = v
                             showControls()
                         },
                         onValueChangeFinished = {
-                            exoPlayer.seekTo((seekingProgress * duration).toLong())
+                            currentPosition = (seekState.value * duration).toLong()
+                            exoPlayer.seekTo(currentPosition)
                             isSeeking = false
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -371,7 +369,7 @@ fun PreviewScreen(
                     ) {
                         Text(
                             text = formatMs(
-                                if (isSeeking) (seekingProgress * duration).toLong()
+                                if (isSeeking) (seekState.value * duration).toLong()
                                 else currentPosition
                             ),
                             color = Color.White,

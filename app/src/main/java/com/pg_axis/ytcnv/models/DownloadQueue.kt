@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import com.arthenica.ffmpegkit.FFmpegKit
 import com.pg_axis.ytcnv.PopupType
 import com.pg_axis.ytcnv.settings.SettingsSave
 import com.pg_axis.ytcnv.utils.DownloadNotificationService
@@ -32,10 +31,36 @@ object DownloadQueue {
     var phase by mutableStateOf(Phase.IDLE)
         private set
 
+    private val runnableHead: Video?
+        get() = videoQueue.firstOrNull()?.takeUnless { it.isPaused }
+
     private var queueRunning = false
     private var activeJob: Job? = null
+    private var interruptedForQueueChange = false
 
     private var keepAliveHolders = 0
+    private lateinit var store: QueueStore
+
+    fun restore(context: Context, callbacks: VideoCallbacks) {
+        if (::store.isInitialized) return
+        val appContext = context.applicationContext
+        // Clean up only files from previous sessions, never a long-paused live transfer.
+        val sessionStart = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) { Video.cleanupOrphanedTempFiles(appContext, sessionStart) }
+        store = QueueStore(appContext)
+        videoQueue = store.read().mapIndexed { index, saved ->
+            Video(saved.id, appContext, QueueCallbacks(callbacks)).apply {
+                with(saved.plan) {
+                    configure(target, isNative, qualityIndex, preferredAudioBitrate, title, author)
+                }
+                progressLost = saved.hadProgress
+                // Ask before restarting an interrupted download, even if it was
+                // still preparing and had no bytes to lose.
+                isPaused = saved.paused || index == 0
+            }
+        }
+        if (videoQueue.isNotEmpty()) store.write(videoQueue)
+    }
 
     /** Call when a title/author dialog opens (app is in the foreground). Pair with [releaseKeepAlive]. */
     fun acquireKeepAlive(context: Context, notificationId: Int) {
@@ -59,33 +84,49 @@ object DownloadQueue {
     }
 
     fun enqueue(context: Context, video: Video, callbacks: VideoCallbacks) {
+        // The share sheet can be the first entry point after a restart.
+        restore(context, callbacks)
         video.attachCallbacks(QueueCallbacks(callbacks))
         videoQueue = videoQueue + video
         processQueue(context.applicationContext)
     }
 
-    /**
-     * Downloads videoQueue[0]; when it completes (or fails / is canceled) it is removed and the next
-     * one starts. Videos added while this is running are picked up by the same loop.
-     */
+    // A paused head blocks the queue. If the head changes, wait for the old
+    // worker to close its streams before starting the new one.
     private fun processQueue(appContext: Context) {
-        if (queueRunning) return
+        store.write(videoQueue)
+        val head = runnableHead
+        if (queueRunning) {
+            if (activeVideo !== head && activeVideo?.isSaving == false) {
+                interruptedForQueueChange = true
+                activeJob?.cancel()
+            }
+            return
+        }
+        if (head == null) return
         queueRunning = true
         val settings = SettingsSave.getInstance(appContext)
         settings.isDownloadRunning = true
 
         scope.launch {
             try {
-                while (videoQueue.isNotEmpty()) {
-                    val next = videoQueue.first()
+                while (true) {
+                    val next = runnableHead ?: break
+                    interruptedForQueueChange = false
                     activeVideo = next
 
-                    val job = launch { next.download() }
+                    val job = launch { next.download { store.write(videoQueue) } }
                     activeJob = job
                     job.join()
                     activeJob = null
 
-                    videoQueue = videoQueue.filter { it !== next }
+                    // A canceled item still in the queue was paused or displaced.
+                    // Keep its ranges even if it moved back during cancellation.
+                    if (!interruptedForQueueChange || next.isDownloaded || next !in videoQueue) {
+                        dequeue(next)
+                        store.write(videoQueue)
+                        scope.launch(Dispatchers.IO) { next.discardFiles() }
+                    }
                     phase = Phase.IDLE
                 }
             } finally {
@@ -101,30 +142,37 @@ object DownloadQueue {
         }
     }
 
-    /**
-     * Moves the waiting video [fromUid] to the position of the waiting video [toUid].
-     * The video being downloaded can neither be moved nor be displaced.
-     */
-    fun move(fromUid: Long, toUid: Long) {
+    fun move(context: Context, fromUid: Long, toUid: Long) {
         val list = videoQueue.toMutableList()
         val from = list.indexOfFirst { it.uid == fromUid }
         val to = list.indexOfFirst { it.uid == toUid }
         if (from < 0 || to < 0 || from == to) return
-        if (list[from] === activeVideo || list[to] === activeVideo) return
         list.add(to, list.removeAt(from))
         videoQueue = list
+        processQueue(context.applicationContext)
     }
 
-    /** Removes a WAITING video; the one being downloaded is ignored (use [cancelActive]). */
-    fun remove(video: Video) {
-        if (video === activeVideo) return
+    fun togglePause(context: Context, video: Video) {
+        if (video !in videoQueue || video.isSaving) return
+        video.isPaused = !video.isPaused
+        processQueue(context.applicationContext)
+    }
+
+    private fun dequeue(video: Video) {
         videoQueue = videoQueue.filter { it !== video }
     }
 
-    /** Cancels the ACTIVE video only; the queue then continues with the next one. */
-    fun cancelActive() {
-        FFmpegKit.cancel()
-        activeJob?.cancel()
+    fun remove(context: Context, video: Video) {
+        if (video !in videoQueue || video.isSaving) return
+        dequeue(video)
+        if (video !== activeVideo) {
+            scope.launch(Dispatchers.IO) { video.discardFiles() }
+        }
+        processQueue(context.applicationContext)
+    }
+
+    fun cancelActive(context: Context) {
+        activeVideo?.let { remove(context, it) }
     }
 
     private class QueueCallbacks(private val delegate: VideoCallbacks) : VideoCallbacks {

@@ -50,12 +50,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val preferredDefaultFormat: TargetFormat
         get() = if (settings.defaultDO.trackType == TrackType.VIDEO) settings.defaultDO.video else settings.defaultDO.audio
 
-    init {
-        viewModelScope.launch(Dispatchers.IO) {
-            Video.cleanupOrphanedTempFiles(context)
-        }
-    }
-
     var showPlaylistPicker by mutableStateOf(false)
     var lastDownloadedSongUri by mutableStateOf<Uri?>(null)
 
@@ -82,7 +76,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var selectedAudioTrackIndex by mutableIntStateOf(0)
         private set
 
-    val cancelButtonIsVisible: Boolean get() = DownloadQueue.phase != DownloadQueue.Phase.IDLE
+    val cancelButtonIsVisible: Boolean get() = DownloadQueue.phase != DownloadQueue.Phase.IDLE && activeVideo?.isSaving == false
     val downloadIndicatorIsVisible: Boolean get() = DownloadQueue.phase == DownloadQueue.Phase.RETRIEVING
     val dwnldProgressIsVisible: Boolean get() = DownloadQueue.phase == DownloadQueue.Phase.DOWNLOADING
     val statusLabelIsVisible: Boolean get() = DownloadQueue.phase != DownloadQueue.Phase.IDLE
@@ -288,7 +282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onCancelConfirmed() {
         showCancelConfirmDialog = false
         // Cancels the ACTIVE video only; the queue then moves on to the next one.
-        DownloadQueue.cancelActive()
+        DownloadQueue.cancelActive(context)
     }
 
     fun onCancelDismissed() {
@@ -443,6 +437,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         override fun stopService() {}
+    }
+
+    init {
+        DownloadQueue.restore(context, downloadCallbacks)
     }
 
     companion object {

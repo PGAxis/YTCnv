@@ -1,0 +1,6 @@
+Bug fixes:
+- Removed obfuscation caused by R8
+
+Additions:
+- Download queue screen rework
+- Added the ability to pause downloads

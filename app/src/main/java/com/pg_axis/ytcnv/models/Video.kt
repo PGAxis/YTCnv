@@ -23,7 +23,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
-import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.pg_axis.ytcnv.PopupType
 import com.pg_axis.ytcnv.R
@@ -36,6 +35,8 @@ import com.pg_axis.ytcnv.utils.StringUtils.cleanAuthor
 import com.pg_axis.ytcnv.utils.StringUtils.cleanTitle
 import com.pg_axis.ytcnv.utils.StringUtils.cleanUrl
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -137,6 +138,7 @@ interface VideoCallbacks {
     fun stopService()
 }
 
+@Keep
 data class DownloadPlan(
     val target: TargetFormat,
     val isNative: Boolean,
@@ -198,6 +200,19 @@ class Video(
 
     val notificationId: Int = id.hashCode()
 
+    var progressLost by mutableStateOf(false)
+        internal set
+    internal var hasPartialData = false
+        private set
+    var isPaused by mutableStateOf(false)
+        internal set
+    var isSaving by mutableStateOf(false)
+        private set
+
+    private val audioCheckpoint = DownloadUtils.StreamCheckpoint()
+    private val videoCheckpoint = DownloadUtils.StreamCheckpoint()
+    private var pendingOutput: Uri? = null
+    private val tempId = java.util.UUID.randomUUID()
     private val imagePath: String = getPath(MediaType.IMAGE)
     private val audioPath: String = getPath(MediaType.AUDIO)
     private val videoPath: String = getPath(MediaType.VIDEO)
@@ -257,14 +272,14 @@ class Video(
 
     private fun getPath(type: MediaType): String {
         return when (type) {
-            MediaType.AUDIO -> File(context.cacheDir, "audio-$id.m4a").absolutePath
-            MediaType.VIDEO -> File(context.cacheDir, "video-$id.mp4").absolutePath
-            MediaType.PROCESSED -> File(context.filesDir, "semi-output-$id.${outputFormat.extension}").absolutePath
-            MediaType.IMAGE -> File(context.cacheDir, "thumbnail-$id.jpg").absolutePath
+            MediaType.AUDIO -> File(context.cacheDir, "audio-$tempId.m4a").absolutePath
+            MediaType.VIDEO -> File(context.cacheDir, "video-$tempId.mp4").absolutePath
+            MediaType.PROCESSED -> File(context.filesDir, "semi-output-$tempId.${outputFormat.extension}").absolutePath
+            MediaType.IMAGE -> File(context.cacheDir, "thumbnail-$tempId.jpg").absolutePath
         }
     }
 
-    private fun deleteFiles() {
+    internal fun discardFiles() {
         listOf(audioPath, videoPath, semiOutputPath, imagePath)
             .forEach { if (File(it).exists()) File(it).delete() }
     }
@@ -478,7 +493,8 @@ class Video(
 
     private fun checkStorage(estimatedStreamBytes: Long, destinationFolderUri: String?): StorageCheckResult {
         val internalAvailable = getAllocatableOrUsableBytes(context.filesDir)
-        val internalRequired = estimatedStreamBytes + INTERNAL_SCRATCH_BUFFER_BYTES
+        val retained = audioCheckpoint.written.sum() + videoCheckpoint.written.sum()
+        val internalRequired = (estimatedStreamBytes - retained).coerceAtLeast(0L) + INTERNAL_SCRATCH_BUFFER_BYTES
         if (internalAvailable != null && internalAvailable < internalRequired) {
             return StorageCheckResult(
                 hasEnoughWithMargin = false,
@@ -584,6 +600,7 @@ class Video(
                     null
                 }
                 if (!safParam.isNullOrBlank()) {
+                    pendingOutput = uri
                     return MuxTarget.Direct(uri, safParam)
                 }
                 try { DocumentFile.fromSingleUri(context, uri)?.delete() } catch (_: Exception) { }
@@ -594,6 +611,7 @@ class Video(
 
 
     private suspend fun offerToKeepPartialFile(filePath: String, extension: String, title: String, streamLabel: String, isVideo: Boolean) {
+        currentCoroutineContext().ensureActive()
         val file = File(filePath)
         if (!file.exists() || file.length() < MIN_SALVAGEABLE_BYTES) return
 
@@ -634,7 +652,7 @@ class Video(
                 return@withContext null
             }
             val author = cleanAuthor(info.uploaderName ?: "")
-            val (title, cleanedAuthor) = cleanTitle(info.name ?: "YouTube_Video", author)
+            val [title, cleanedAuthor] = cleanTitle(info.name, author)
             title to cleanedAuthor
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -706,7 +724,7 @@ class Video(
 
 
     /** Downloads using the [plan] set through [configure]. */
-    suspend fun download() = withContext(Dispatchers.IO) {
+    suspend fun download(onFirstBytes: () -> Unit) = withContext(Dispatchers.IO) {
         val plan = this@Video.plan
         if (plan == null) {
             withContext(Dispatchers.Main) {
@@ -767,9 +785,8 @@ class Video(
                 )
             }
 
-            val (cleanedTitle, cleanedAuthor) = cleanTitle(streamInfo.name ?: "YouTube_Video", cleanAuthor(streamInfo.uploaderName ?: ""))
-            var title = cleanedTitle
-            val unalteredTitle = streamInfo.name?.trim() ?: title
+            val [cleanedTitle, cleanedAuthor] = cleanTitle(streamInfo.name, cleanAuthor(streamInfo.uploaderName ?: ""))
+            val unalteredTitle = streamInfo.name.trim()
 
             // Download thumbnail
             val thumbnailUrl = streamInfo.thumbnails.maxByOrNull { it.height }?.url
@@ -777,7 +794,7 @@ class Video(
             if (thumbnailUrl != null) {
                 val bytes = URL(thumbnailUrl).readBytes()
                 val ext = DownloadUtils.detectImageExtension(bytes)
-                val tempThumbnail = File(context.cacheDir, "tempThumbnail-$id.$ext").absolutePath
+                val tempThumbnail = File(context.cacheDir, "tempThumbnail-$tempId.$ext").absolutePath
                 File(tempThumbnail).writeBytes(bytes)
                 if (ext == "jpg") {
                     File(tempThumbnail).renameTo(File(imagePath))
@@ -795,26 +812,10 @@ class Video(
             // Title/author were confirmed
             val confirmedTitle = plan.title ?: cleanedTitle
             val confirmedAuthor = plan.author ?: cleanedAuthor
-            title = if (confirmedTitle.filter { it !in "/\\:*?\"<>|" } == confirmedTitle) confirmedTitle
+            val title = if (confirmedTitle.filter { it !in "/\\:*?\"<>|" } == confirmedTitle) confirmedTitle
             else cleanTitle(confirmedTitle, confirmedAuthor).first
 
-            // Update history (pending)
             withContext(Dispatchers.Main) {
-                val existing = settings.downloadHistory.find { it.urlOrId == id }
-                val newItem = SettingsSave.HistoryItem(
-                    title = unalteredTitle,
-                    metadataTitle = confirmedTitle,
-                    metadataAuthor = confirmedAuthor,
-                    isMp3 = isMp3,
-                    urlOrId = id,
-                    downloaded = false,
-                    uri = ""
-                )
-                val updated = settings.downloadHistory.toMutableList()
-                updated.remove(existing)
-                updated.add(0, newItem)
-                settings.downloadHistory = updated
-
                 statusLabelText = buildAnnotatedString {
                     append(context.getString(R.string.sl_download))
                     append(" ")
@@ -825,6 +826,7 @@ class Video(
                 callbacks.onDownloadInProgress()
             }
 
+            val resumedBytes = audioCheckpoint.written.sum() + videoCheckpoint.written.sum()
             var lastNotifiedTime = 0L
             var lastUiUpdateTime = 0L
             var phaseStartTimeMs = System.currentTimeMillis()
@@ -833,6 +835,13 @@ class Video(
                 lastUiUpdateTime = 0L
             }
             fun onFfmpegOrDownloadProgress(progress: Float, ffmpeg: Boolean) {
+                // Stream progress runs on Main. Record the first write even when
+                // the visible percentage still rounds down to zero.
+                if (!ffmpeg && progress > 0f && !hasPartialData) {
+                    hasPartialData = true
+                    progressLost = false
+                    onFirstBytes()
+                }
                 val nowMs = System.currentTimeMillis()
                 val isFinal = progress >= 1f
                 val dueForUiUpdate = isFinal || nowMs - lastUiUpdateTime >= UI_UPDATE_INTERVAL_MS
@@ -846,7 +855,7 @@ class Video(
                         val downloaded = (progress * bytesTotal).toLong().coerceIn(0L, bytesTotal)
                         bytesDownloaded = downloaded
                         val elapsedSec = elapsedSeconds.coerceAtLeast(1L)
-                        downloadSpeedBytesPerSec = downloaded / elapsedSec
+                        downloadSpeedBytesPerSec = (downloaded - resumedBytes).coerceAtLeast(0L) / elapsedSec
                         etaSeconds = if (downloadSpeedBytesPerSec > 0) (bytesTotal - downloaded) / downloadSpeedBytesPerSec else null
                     } else if (ffmpeg) {
                         downloadSpeedBytesPerSec = 0L
@@ -873,8 +882,9 @@ class Video(
                 downloadVideo(streamInfo, target, isNative, confirmedTitle, confirmedAuthor, title, unalteredTitle, hasThumbnail, ::beginPhaseTimer, ::onFfmpegOrDownloadProgress)
             }
         } catch (_: kotlinx.coroutines.CancellationException) {
-            FFmpegKit.cancel()
-            deleteFiles()
+            // Queue pauses and removals cancel the job. Only a declined prompt
+            // inside a still-running job should display the cancellation dialog.
+            currentCoroutineContext().ensureActive()
             callbacks.stopService()
             DownloadNotificationService.setProgressType(false)
             withContext(Dispatchers.Main) {
@@ -882,8 +892,6 @@ class Video(
                 callbacks.onCanceled()
             }
         } catch (e: Exception) {
-            FFmpegKit.cancel()
-            deleteFiles()
             callbacks.stopService()
             DownloadNotificationService.setProgressType(false)
             withContext(Dispatchers.Main) {
@@ -891,7 +899,11 @@ class Video(
                 callbacks.onFailed()
             }
         } finally {
-            deleteFiles()
+            pendingOutput?.let { uri ->
+                runCatching { DocumentFile.fromSingleUri(context, uri)?.delete() }
+                pendingOutput = null
+            }
+            File(semiOutputPath).delete()
             DownloadNotificationService.setProgressType(false)
             callbacks.stopService()
         }
@@ -1002,7 +1014,7 @@ class Video(
             rawIsVideo = false
             rawLabel = "audio"
             try {
-                DownloadUtils.downloadStream(audioStream.content, audioPath,
+                DownloadUtils.downloadStream(audioStream.content, audioPath, audioCheckpoint,
                     onProgress = { onProgress(it, false) },
                     urlRefresher = { getAudioStream()?.content ?: audioStream.content }
                 )
@@ -1017,7 +1029,7 @@ class Video(
             rawIsVideo = true
             rawLabel = "audio+video"
             try {
-                DownloadUtils.downloadStream(muxed.content, videoPath,
+                DownloadUtils.downloadStream(muxed.content, videoPath, videoCheckpoint,
                     onProgress = { onProgress(it, false) },
                     urlRefresher = {
                         StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$id")
@@ -1048,50 +1060,16 @@ class Video(
 
         val ffmpegCmd = buildAudioFfmpegCommand(inputForFFmpeg, ffmpegOutputPath, confirmedTitle, confirmedAuthor, target, reencode, hasThumbnail)
         withContext(Dispatchers.Main) {
+            downloadProgress = 0f
             isMuxing = true
             muxedBytesTotalEstimate = bytesTotal
             muxedBytesEstimate = 0L
             muxEtaSeconds = null
         }
         val ffmpegResult = DownloadUtils.runFFmpeg(ffmpegCmd, streamInfo.duration) { onProgress(it, true) }
-        withContext(Dispatchers.Main) { isMuxing = false }
-
-        listOf(audioPath, videoPath, imagePath).forEach { if (File(it).exists()) File(it).delete() }
-
         if (ffmpegResult) {
-            val savedUri: Uri? = when (muxTarget) {
-                is MuxTarget.Direct -> muxTarget.uri
-                is MuxTarget.Local -> {
-                    val uri = FileSaver.saveAudio(context, fileName, muxTarget.path, settings.fileUri.ifBlank { null })
-                    if (File(muxTarget.path).exists()) File(muxTarget.path).delete()
-                    uri
-                }
-            }
-            if (settings.notifyOnFinish) {
-                DownloadNotificationService.showFinishNotification(context, fileName, notificationId)
-            }
-            withContext(Dispatchers.Main) {
-                if (savedUri != null) {
-                    val updated = settings.downloadHistory.toMutableList()
-                    val existingIndex = updated.indexOfFirst { it.urlOrId == id }
-                    if (existingIndex != -1) {
-                        updated[existingIndex] = updated[existingIndex].copy(downloaded = true, uri = savedUri.toString())
-                    } else {
-                        updated.add(0, SettingsSave.HistoryItem(
-                            title = unalteredTitle, metadataTitle = confirmedTitle, metadataAuthor = confirmedAuthor,
-                            isMp3 = isMp3, urlOrId = id, downloaded = true, uri = savedUri.toString()
-                        ))
-                    }
-                    settings.downloadHistory = updated
-                }
-                isDownloaded = true
-                callbacks.showPopup(context.getString(R.string.pt_finished), context.getString(R.string.pm_finished), PopupType.SUCCESS)
-                callbacks.onDownloadFinished(savedUri, true)
-            }
+            saveResult(muxTarget, fileName, unalteredTitle, confirmedTitle, confirmedAuthor)
         } else {
-            if (muxTarget is MuxTarget.Direct) {
-                try { DocumentFile.fromSingleUri(context, muxTarget.uri)?.delete() } catch (_: Exception) { }
-            }
             offerToKeepPartialFile(rawPath, rawExtension, title, rawLabel, rawIsVideo)
             withContext(Dispatchers.Main) {
                 callbacks.showPopup(context.getString(R.string.pt_failed), context.getString(R.string.pm_failed), PopupType.ERROR)
@@ -1160,36 +1138,36 @@ class Video(
             val audioStream = getAudioStream()
 
             val videoBytes = getRemoteContentLength(videoOnlyStream.content) ?: 0L
-            val audioBytes = audioStream?.let { getRemoteContentLength(it.content) } ?: 0L
+            val audioBytes = (audioStream?.content ?: muxed?.content)?.let { getRemoteContentLength(it) } ?: 0L
             val estimatedBytes = videoBytes + audioBytes
             ensureEnoughStorage(estimatedBytes, settings.fileVidUri)
             withContext(Dispatchers.Main) { bytesTotal = estimatedBytes }
 
             try {
-                val videoBytesDone = AtomicLong(0L)
-                val audioBytesDone = AtomicLong(0L)
+                // Both streams report on Main. Fall back to equal weights when
+                // the server does not supply lengths for both HEAD requests.
+                val videoWeight = if (videoBytes > 0 && audioBytes > 0) videoBytes.toFloat() / estimatedBytes else 0.5f
+                var videoFraction = if (videoBytes > 0) videoCheckpoint.written.sum().toFloat() / videoBytes else 0f
+                var audioFraction = if (audioBytes > 0) audioCheckpoint.written.sum().toFloat() / audioBytes else 0f
 
                 fun reportCombined() {
-                    val combined = videoBytesDone.get() + audioBytesDone.get()
-                    val combinedFraction = if (estimatedBytes > 0) {
-                        (combined.toFloat() / estimatedBytes).coerceIn(0f, 1f)
-                    } else 0f
+                    val combinedFraction = (videoFraction * videoWeight + audioFraction * (1f - videoWeight)).coerceIn(0f, 1f)
                     onProgress(combinedFraction, false)
                 }
 
                 withContext(Dispatchers.IO) {
                     val audioJob = launch {
                         if (audioStream != null) {
-                            DownloadUtils.downloadStream(audioStream.content, audioPath,
+                            DownloadUtils.downloadStream(audioStream.content, audioPath, audioCheckpoint,
                                 onProgress = { p ->
-                                    audioBytesDone.set((p * audioBytes).toLong())
+                                    audioFraction = p
                                     reportCombined()
                                 },
                                 urlRefresher = { getAudioStream()?.content ?: audioStream.content })
                         } else if (muxed != null) {
-                            DownloadUtils.downloadStream(muxed.content, audioPath,
+                            DownloadUtils.downloadStream(muxed.content, audioPath, audioCheckpoint,
                                 onProgress = { p ->
-                                    audioBytesDone.set((p * 0).toLong())
+                                    audioFraction = p
                                     reportCombined()
                                 },
                                 urlRefresher = {
@@ -1201,9 +1179,9 @@ class Video(
                         }
                     }
                     val videoJob = launch {
-                        DownloadUtils.downloadStream(videoOnlyStream.content, videoPath,
+                        DownloadUtils.downloadStream(videoOnlyStream.content, videoPath, videoCheckpoint,
                             onProgress = { p ->
-                                videoBytesDone.set((p * videoBytes).toLong())
+                                videoFraction = p
                                 reportCombined()
                             },
                             urlRefresher = { getVideoStream()?.content ?: videoOnlyStream.content })
@@ -1245,7 +1223,7 @@ class Video(
             withContext(Dispatchers.Main) { bytesTotal = estimatedBytes }
 
             try {
-                DownloadUtils.downloadStream(muxed.content, videoPath,
+                DownloadUtils.downloadStream(muxed.content, videoPath, videoCheckpoint,
                     onProgress = { onProgress(it, false) },
                     urlRefresher = {
                         StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$id")
@@ -1299,50 +1277,16 @@ class Video(
         rawSources: List<RawSource>, muxTarget: MuxTarget, fileName: String, onProgress: (Float) -> Unit
     ) {
         withContext(Dispatchers.Main) {
+            downloadProgress = 0f
             isMuxing = true
             muxedBytesTotalEstimate = bytesTotal
             muxedBytesEstimate = 0L
             muxEtaSeconds = null
         }
         val ffmpegResult = DownloadUtils.runFFmpeg(ffmpegArgs, streamInfo.duration, onProgress)
-        withContext(Dispatchers.Main) { isMuxing = false }
-
-        rawSources.forEach { if (File(it.path).exists()) File(it.path).delete() }
-
         if (ffmpegResult) {
-            val savedUri: Uri? = when (muxTarget) {
-                is MuxTarget.Direct -> muxTarget.uri
-                is MuxTarget.Local -> {
-                    val uri = FileSaver.saveVideo(context, fileName, muxTarget.path, settings.fileVidUri.ifBlank { null })
-                    if (File(muxTarget.path).exists()) File(muxTarget.path).delete()
-                    uri
-                }
-            }
-            if (settings.notifyOnFinish) {
-                DownloadNotificationService.showFinishNotification(context, fileName, notificationId)
-            }
-            withContext(Dispatchers.Main) {
-                if (savedUri != null) {
-                    val updated = settings.downloadHistory.toMutableList()
-                    val existingIndex = updated.indexOfFirst { it.urlOrId == id }
-                    if (existingIndex != -1) {
-                        updated[existingIndex] = updated[existingIndex].copy(downloaded = true, uri = savedUri.toString())
-                    } else {
-                        updated.add(0, SettingsSave.HistoryItem(
-                            title = unalteredTitle, metadataTitle = confirmedTitle, metadataAuthor = confirmedAuthor,
-                            isMp3 = isMp3, urlOrId = id, downloaded = true, uri = savedUri.toString()
-                        ))
-                    }
-                    settings.downloadHistory = updated
-                }
-                isDownloaded = true
-                callbacks.showPopup(context.getString(R.string.pt_finished), context.getString(R.string.pm_finished), PopupType.SUCCESS)
-                callbacks.onDownloadFinished(savedUri, false)
-            }
+            saveResult(muxTarget, fileName, unalteredTitle, confirmedTitle, confirmedAuthor)
         } else {
-            if (muxTarget is MuxTarget.Direct) {
-                try { DocumentFile.fromSingleUri(context, muxTarget.uri)?.delete() } catch (_: Exception) { }
-            }
             rawSources.forEach { offerToKeepPartialFile(it.path, it.extension, title, it.label, it.isVideo) }
             withContext(Dispatchers.Main) {
                 callbacks.showPopup(context.getString(R.string.pt_failed), context.getString(R.string.pm_failed), PopupType.ERROR)
@@ -1351,6 +1295,39 @@ class Video(
             if (settings.notifyOnFail) {
                 DownloadNotificationService.showFailedNotification(context, context.getString(R.string.pm_failed), notificationId)
             }
+        }
+    }
+
+    private suspend fun saveResult(
+        target: MuxTarget, fileName: String, originalTitle: String, title: String, author: String
+    ) {
+        // Once the final copy begins there is no resumable operation left.
+        withContext(Dispatchers.Main) {
+            isSaving = true
+            isMuxing = false
+            downloadProgress = 1f
+        }
+        val uri = when (target) {
+            is MuxTarget.Direct -> target.uri
+            is MuxTarget.Local -> if (isMp3) {
+                FileSaver.saveAudio(context, fileName, target.path, settings.fileUri.ifBlank { null })
+            } else {
+                FileSaver.saveVideo(context, fileName, target.path, settings.fileVidUri.ifBlank { null })
+            }
+        } ?: throw java.io.IOException("Could not save $fileName")
+        pendingOutput = null
+        withContext(Dispatchers.Main) {
+            val item = SettingsSave.HistoryItem(
+                title = originalTitle, metadataTitle = title, metadataAuthor = author,
+                isMp3 = isMp3, urlOrId = id, downloaded = true, uri = uri.toString()
+            )
+            settings.downloadHistory = listOf(item) + settings.downloadHistory.filterNot { it.urlOrId == id }
+            isDownloaded = true
+            callbacks.showPopup(context.getString(R.string.pt_finished), context.getString(R.string.pm_finished), PopupType.SUCCESS)
+            callbacks.onDownloadFinished(uri, isMp3)
+        }
+        if (settings.notifyOnFinish) {
+            DownloadNotificationService.showFinishNotification(context, fileName, notificationId)
         }
     }
 
@@ -1399,8 +1376,7 @@ class Video(
         private const val UI_UPDATE_INTERVAL_MS = 500L // 2 updates/sec; use 1000L for 1/sec
         private const val INTERNAL_SCRATCH_BUFFER_BYTES = 100L * 1024 * 1024
 
-        fun cleanupOrphanedTempFiles(context: Context, olderThanMs: Long = 60 * 60 * 1000L) {
-            val cutoff = System.currentTimeMillis() - olderThanMs
+        fun cleanupOrphanedTempFiles(context: Context, cutoff: Long) {
             val prefixes = listOf("audio-", "video-", "thumbnail-", "tempThumbnail-")
             (context.cacheDir.listFiles() ?: emptyArray())
                 .filter { file -> prefixes.any { file.name.startsWith(it) } && file.lastModified() < cutoff }

@@ -11,7 +11,7 @@ android {
     namespace = "com.pg_axis.ytcnv"
     compileSdk {
         version = release(37) {
-            minorApiLevel = 0
+            minorApiLevel = 2
         }
     }
 
@@ -32,8 +32,8 @@ android {
         applicationId = "com.pg_axis.ytcnv"
         minSdk = 25
         targetSdk = 37
-        versionCode = 75
-        versionName = "3.17.2"
+        versionCode = 76
+        versionName = "3.18.0"
 
         ndk {
             //noinspection ChromeOsAbiSupport
@@ -95,7 +95,6 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.gson)
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.navigation.compose)
     implementation(libs.newpipe.extractor)

@@ -286,12 +286,15 @@ fun MainScreen(
                 }
             }
 
-            if (viewModel.videoQueue.size > 1) {
+            val waiting = viewModel.videoQueue.count { it !== viewModel.activeVideo }
+            if (waiting > 0) {
                 Text(
-                    text = stringResource(R.string.queue_more_waiting, viewModel.videoQueue.size - 1),
+                    text = if (viewModel.activeVideo == null) {
+                        "${stringResource(R.string.queue_paused)} · $waiting"
+                    } else stringResource(R.string.queue_more_waiting, waiting),
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenHistory).padding(vertical = 8.dp),
                     textAlign = TextAlign.Center
                 )
             }
@@ -327,7 +330,7 @@ fun MainScreen(
                         IconButton(onClick = onOpenHistory, modifier = Modifier.size(30.dp).align(Alignment.CenterEnd), shape = RoundedCornerShape(0.dp)) {
                             Icon(
                                 painter = painterResource(id = R.drawable.arrow_right),
-                                contentDescription = "Settings",
+                                contentDescription = stringResource(R.string.download_history),
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
